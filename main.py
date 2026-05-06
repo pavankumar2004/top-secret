@@ -1,0 +1,236 @@
+"""
+Trader — Real-time Binance trading system with AI analysis.
+
+Main entry point. Starts the data pipeline:
+1. Screens top pairs by volume
+2. Opens WebSocket streams for all tracked pairs
+3. Stores and processes data in real-time
+4. Displays live dashboard
+
+Usage:
+    python main.py              # Run with live dashboard
+    python main.py --headless   # Run without dashboard (logging only)
+"""
+
+import asyncio
+import argparse
+import logging
+import signal
+import sys
+
+from config.settings import settings
+from data.pair_screener import PairScreener
+from data.websocket_manager import WebSocketManager
+from data.data_store import DataStore
+from dashboard.terminal import run_dashboard
+
+
+# ─── Logging ────────────────────────────────────────────────────────────────────
+
+def setup_logging(level: str = "INFO", headless: bool = False):
+    """Configure logging."""
+    fmt = "%(asctime)s | %(levelname)-8s | %(name)-25s | %(message)s"
+    datefmt = "%H:%M:%S"
+
+    handlers = []
+    if headless:
+        handlers.append(logging.StreamHandler(sys.stdout))
+
+    # Always log to file
+    import os
+    os.makedirs(settings.log_dir, exist_ok=True)
+    handlers.append(logging.FileHandler(f"{settings.log_dir}/trader.log"))
+
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format=fmt,
+        datefmt=datefmt,
+        handlers=handlers,
+    )
+
+    # Suppress noisy libraries
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+    logging.getLogger("asyncio").setLevel(logging.WARNING)
+
+
+logger = logging.getLogger("main")
+
+
+# ─── Main System ────────────────────────────────────────────────────────────────
+
+class TradingSystem:
+    """Orchestrates the entire trading pipeline."""
+
+    def __init__(self):
+        self.screener = PairScreener()
+        self.ws_manager = WebSocketManager()
+        self.data_store = DataStore()
+        self._shutdown_event = asyncio.Event()
+
+    async def start(self, headless: bool = False):
+        """Start the trading system."""
+        logger.info("=" * 60)
+        logger.info("  ⚡ TRADER — Real-Time Binance Trading System")
+        logger.info("=" * 60)
+        logger.info(f"  Mode: {'Headless' if headless else 'Dashboard'}")
+        logger.info(f"  Testnet: {settings.binance.testnet}")
+        logger.info(f"  WS Endpoint: {settings.binance.ws_base}")
+        logger.info(f"  REST Endpoint: {settings.binance.rest_base}")
+        logger.info("=" * 60)
+
+        try:
+            # Step 1: Screen top pairs
+            logger.info("Step 1/3: Screening top pairs by volume...")
+            top_pairs = await self.screener.get_top_pairs()
+
+            if not top_pairs:
+                logger.error("No pairs found! Check your internet connection or API endpoint.")
+                return
+
+            symbols = [p["symbol"] for p in top_pairs]
+            logger.info(f"Top {len(symbols)} pairs:")
+            for i, p in enumerate(top_pairs, 1):
+                logger.info(f"  {i:2d}. {p['symbol']:12s} | ${p['volume_usdt']:>15,.0f} vol | ${p['price']:>12,.2f} | {p['price_change_pct']:+.1f}%")
+
+            # Ensure symbols exist in data store
+            for sym in symbols:
+                self.data_store.ensure_symbol(sym)
+
+            # Step 2: Register WebSocket callbacks
+            logger.info("Step 2/3: Registering stream callbacks...")
+            self.ws_manager.on("depth20@100ms", self.data_store.handle_depth)
+            self.ws_manager.on("depth20", self.data_store.handle_depth)
+            self.ws_manager.on("trade", self.data_store.handle_trade)
+            self.ws_manager.on("aggTrade", self.data_store.handle_trade)  # fallback
+            self.ws_manager.on("forceOrder", self.data_store.handle_force_order)
+
+            # Step 3: Open WebSocket streams
+            logger.info("Step 3/3: Opening WebSocket streams...")
+
+            # Subscribe to per-symbol streams
+            # Note: Using @trade instead of @aggTrade (aggTrade is blocked in some regions)
+            # Note: @kline_1m is blocked in some regions, we build candles from trades
+            stream_types = [
+                "depth20@100ms",   # Order book (top 20 levels, 100ms updates)
+                "trade",           # Individual trades (works in all regions)
+            ]
+            await self.ws_manager.subscribe_symbols(symbols, stream_types)
+
+            # Subscribe to global liquidation stream
+            await self.ws_manager.subscribe_global("!forceOrder@arr")
+
+            logger.info("All streams connected! System is live.")
+
+            # Step 4: Run main loop
+            tasks = []
+
+            if not headless:
+                # Run dashboard
+                tasks.append(asyncio.create_task(run_dashboard(self.data_store)))
+
+            # Periodic pair refresh
+            tasks.append(asyncio.create_task(self._pair_refresh_loop(symbols, stream_types)))
+
+            # Periodic stats logging (for headless mode)
+            if headless:
+                tasks.append(asyncio.create_task(self._stats_log_loop()))
+
+            # Wait for shutdown
+            tasks.append(asyncio.create_task(self._shutdown_event.wait()))
+
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+
+            # Cancel remaining tasks
+            for task in pending:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        except Exception as e:
+            logger.error(f"System error: {e}", exc_info=True)
+        finally:
+            await self.shutdown()
+
+    async def _pair_refresh_loop(self, current_symbols: list[str], stream_types: list[str]):
+        """Periodically refresh pair rankings and resubscribe if changed."""
+        while not self._shutdown_event.is_set():
+            await asyncio.sleep(settings.screener.refresh_interval)
+            try:
+                new_pairs = await self.screener.refresh()
+                new_symbols = [p["symbol"] for p in new_pairs]
+
+                if set(new_symbols) != set(current_symbols):
+                    logger.info(f"Pair rankings changed! Resubscribing...")
+                    logger.info(f"  Old: {current_symbols}")
+                    logger.info(f"  New: {new_symbols}")
+
+                    # Ensure new symbols exist in store
+                    for sym in new_symbols:
+                        self.data_store.ensure_symbol(sym)
+
+                    # Reconnect streams
+                    await self.ws_manager.unsubscribe_all()
+                    await self.ws_manager.subscribe_symbols(new_symbols, stream_types)
+                    await self.ws_manager.subscribe_global("!forceOrder@arr")
+                    current_symbols = new_symbols
+
+            except Exception as e:
+                logger.error(f"Pair refresh error: {e}")
+
+    async def _stats_log_loop(self):
+        """Log stats periodically (for headless mode)."""
+        while not self._shutdown_event.is_set():
+            await asyncio.sleep(30)
+            snapshot = self.data_store.get_snapshot()
+            for symbol, metrics in snapshot.items():
+                logger.info(
+                    f"{symbol:12s} | ${metrics['price']:>10,.2f} | "
+                    f"OBI={metrics['obi_20']:+.3f} | "
+                    f"Delta={metrics['delta_1m']:>+12,.0f} | "
+                    f"VolZ={metrics['vol_zscore']:+.1f}"
+                )
+
+    async def shutdown(self):
+        """Graceful shutdown."""
+        logger.info("Shutting down...")
+        await self.ws_manager.unsubscribe_all()
+        await self.screener.close()
+        logger.info("Shutdown complete.")
+
+    def request_shutdown(self):
+        """Request system shutdown (called from signal handler)."""
+        self._shutdown_event.set()
+
+
+# ─── Entry Point ────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Real-time Binance trading system")
+    parser.add_argument("--headless", action="store_true", help="Run without dashboard")
+    parser.add_argument("--log-level", default="INFO", help="Logging level")
+    args = parser.parse_args()
+
+    setup_logging(level=args.log_level, headless=args.headless)
+
+    system = TradingSystem()
+
+    # Handle Ctrl+C gracefully
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, system.request_shutdown)
+
+    try:
+        loop.run_until_complete(system.start(headless=args.headless))
+    except KeyboardInterrupt:
+        logger.info("Interrupted by user")
+        loop.run_until_complete(system.shutdown())
+    finally:
+        loop.close()
+
+
+if __name__ == "__main__":
+    main()
