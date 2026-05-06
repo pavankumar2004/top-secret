@@ -22,6 +22,8 @@ from config.settings import settings
 from data.pair_screener import PairScreener
 from data.websocket_manager import WebSocketManager
 from data.data_store import DataStore
+from signals.aggregator import SignalAggregator
+from ai.analyzer import AIAnalyzer
 from dashboard.terminal import run_dashboard
 
 
@@ -65,6 +67,8 @@ class TradingSystem:
         self.screener = PairScreener()
         self.ws_manager = WebSocketManager()
         self.data_store = DataStore()
+        self.signal_aggregator = SignalAggregator(self.data_store)
+        self.ai_analyzer = AIAnalyzer(self.data_store)
         self._shutdown_event = asyncio.Event()
 
     async def start(self, headless: bool = False):
@@ -74,6 +78,7 @@ class TradingSystem:
         logger.info("=" * 60)
         logger.info(f"  Mode: {'Headless' if headless else 'Dashboard'}")
         logger.info(f"  Testnet: {settings.binance.testnet}")
+        logger.info(f"  AI: {'Enabled' if self.ai_analyzer.is_available else 'Disabled (no API key)'}")
         logger.info(f"  WS Endpoint: {settings.binance.ws_base}")
         logger.info(f"  REST Endpoint: {settings.binance.rest_base}")
         logger.info("=" * 60)
@@ -128,6 +133,9 @@ class TradingSystem:
                 # Run dashboard
                 tasks.append(asyncio.create_task(run_dashboard(self.data_store)))
 
+            # Signal scanning loop (runs every 5 seconds)
+            tasks.append(asyncio.create_task(self._signal_scan_loop()))
+
             # Periodic pair refresh
             tasks.append(asyncio.create_task(self._pair_refresh_loop(symbols, stream_types)))
 
@@ -152,6 +160,56 @@ class TradingSystem:
             logger.error(f"System error: {e}", exc_info=True)
         finally:
             await self.shutdown()
+
+    async def _signal_scan_loop(self):
+        """Periodically scan for trading signals and run AI analysis."""
+        # Wait for initial data to accumulate
+        await asyncio.sleep(10)
+        logger.info("Signal scanner started (scanning every 5s)")
+
+        while not self._shutdown_event.is_set():
+            try:
+                # Run signal aggregator
+                candidates = self.signal_aggregator.scan()
+
+                # Log all scored candidates
+                if candidates:
+                    logger.info(f"--- Signal Scan: {len(candidates)} candidates ---")
+                    for c in candidates[:5]:  # Top 5
+                        logger.info(
+                            f"  {c.symbol:12s} | {c.direction:6s} | "
+                            f"Score={c.composite_score:5.1f} | {c.confidence} | "
+                            f"Reasons: {', '.join(c.reasons[:3])}"
+                        )
+
+                # Get actionable candidates (score >= 40, confidence >= MEDIUM)
+                actionable = [c for c in candidates if c.is_actionable]
+
+                if actionable:
+                    logger.warning(
+                        f"🎯 {len(actionable)} ACTIONABLE signal(s) detected!"
+                    )
+
+                    # Send through AI filter (if available)
+                    for candidate in actionable[:3]:  # Max 3 AI calls per scan
+                        verdict = await self.ai_analyzer.filter_candidate(candidate)
+                        if verdict.is_approved:
+                            logger.warning(
+                                f"✅ AI APPROVED: {candidate.symbol} {candidate.direction} "
+                                f"Score={candidate.composite_score} | "
+                                f"{verdict.reasoning}"
+                            )
+                            # TODO Phase 4: Send to execution engine
+                        else:
+                            logger.info(
+                                f"❌ AI {verdict.verdict}: {candidate.symbol} | "
+                                f"{verdict.reasoning}"
+                            )
+
+            except Exception as e:
+                logger.error(f"Signal scan error: {e}", exc_info=True)
+
+            await asyncio.sleep(5)
 
     async def _pair_refresh_loop(self, current_symbols: list[str], stream_types: list[str]):
         """Periodically refresh pair rankings and resubscribe if changed."""
@@ -183,13 +241,16 @@ class TradingSystem:
         """Log stats periodically (for headless mode)."""
         while not self._shutdown_event.is_set():
             await asyncio.sleep(30)
-            snapshot = self.data_store.get_snapshot()
-            for symbol, metrics in snapshot.items():
+            # Log signal summary
+            summary = self.signal_aggregator.get_summary()
+            logger.info(summary)
+
+            # Log AI stats if available
+            if self.ai_analyzer.is_available:
+                ai_stats = self.ai_analyzer.get_stats()
                 logger.info(
-                    f"{symbol:12s} | ${metrics['price']:>10,.2f} | "
-                    f"OBI={metrics['obi_20']:+.3f} | "
-                    f"Delta={metrics['delta_1m']:>+12,.0f} | "
-                    f"VolZ={metrics['vol_zscore']:+.1f}"
+                    f"AI Stats: calls={ai_stats['total_calls']} "
+                    f"cost=${ai_stats['daily_cost_usd']:.3f}"
                 )
 
     async def shutdown(self):
