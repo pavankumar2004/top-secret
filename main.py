@@ -24,6 +24,7 @@ from data.websocket_manager import WebSocketManager
 from data.data_store import DataStore
 from signals.aggregator import SignalAggregator
 from ai.analyzer import AIAnalyzer
+from execution.trade_executor import TradeExecutor
 from dashboard.terminal import run_dashboard
 
 
@@ -69,6 +70,7 @@ class TradingSystem:
         self.data_store = DataStore()
         self.signal_aggregator = SignalAggregator(self.data_store)
         self.ai_analyzer = AIAnalyzer(self.data_store)
+        self.executor = TradeExecutor(self.data_store)
         self._shutdown_event = asyncio.Event()
 
     async def start(self, headless: bool = False):
@@ -126,6 +128,9 @@ class TradingSystem:
 
             logger.info("All streams connected! System is live.")
 
+            # Initialize trade executor
+            await self.executor.initialize()
+
             # Step 4: Run main loop
             tasks = []
 
@@ -135,6 +140,9 @@ class TradingSystem:
 
             # Signal scanning loop (runs every 5 seconds)
             tasks.append(asyncio.create_task(self._signal_scan_loop()))
+
+            # Position monitoring loop (updates P&L, checks SL/TP)
+            tasks.append(asyncio.create_task(self._position_monitor_loop()))
 
             # Periodic pair refresh
             tasks.append(asyncio.create_task(self._pair_refresh_loop(symbols, stream_types)))
@@ -192,6 +200,10 @@ class TradingSystem:
 
                     # Send through AI filter (if available)
                     for candidate in actionable[:3]:  # Max 3 AI calls per scan
+                        # Skip if we already have a position in this symbol
+                        if candidate.symbol in self.executor.position_manager.open_positions:
+                            continue
+
                         verdict = await self.ai_analyzer.filter_candidate(candidate)
                         if verdict.is_approved:
                             logger.warning(
@@ -199,7 +211,13 @@ class TradingSystem:
                                 f"Score={candidate.composite_score} | "
                                 f"{verdict.reasoning}"
                             )
-                            # TODO Phase 4: Send to execution engine
+                            # Execute the trade!
+                            position = await self.executor.execute(candidate, verdict)
+                            if position:
+                                logger.warning(
+                                    f"🚀 Trade live: {position.direction} {position.symbol} "
+                                    f"@ ${position.entry_price:,.2f}"
+                                )
                         else:
                             logger.info(
                                 f"❌ AI {verdict.verdict}: {candidate.symbol} | "
@@ -210,6 +228,30 @@ class TradingSystem:
                 logger.error(f"Signal scan error: {e}", exc_info=True)
 
             await asyncio.sleep(5)
+
+    async def _position_monitor_loop(self):
+        """Monitor open positions: update P&L, check SL/TP every second."""
+        await asyncio.sleep(15)  # Wait for data to accumulate
+        logger.info("Position monitor started")
+
+        while not self._shutdown_event.is_set():
+            try:
+                self.executor.update_positions()
+
+                # Log position status every 30 seconds
+                if self.executor.position_manager.open_positions:
+                    summary = self.executor.get_summary()
+                    if summary["open_positions"] > 0:
+                        logger.info(
+                            f"📊 Positions: {summary['open_positions']} open | "
+                            f"Unrealized PnL: ${summary['unrealized_pnl']:+,.2f} | "
+                            f"Realized PnL: ${summary['realized_pnl']:+,.2f} | "
+                            f"Win Rate: {summary['win_rate']}"
+                        )
+            except Exception as e:
+                logger.error(f"Position monitor error: {e}")
+
+            await asyncio.sleep(1)
 
     async def _pair_refresh_loop(self, current_symbols: list[str], stream_types: list[str]):
         """Periodically refresh pair rankings and resubscribe if changed."""
